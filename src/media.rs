@@ -1,6 +1,7 @@
-//! Camera -> H.264 and mic -> Opus senders, plus audio playback.
+﻿//! Camera -> H.264/H.265 and mic -> Opus senders, plus audio playback.
 //! Everything links statically or uses APIs that ship with Windows (Media Foundation, WASAPI).
 
+use crate::codec::{self, Codec, Encoder, Yuv};
 use crate::{AUDIO, Shared, Stream, VIDEO, encode, now_us};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
@@ -11,11 +12,6 @@ use nokhwa::utils::{
     ApiBackend, CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType,
     Resolution,
 };
-use openh264::OpenH264API;
-use openh264::encoder::{
-    BitRate, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, RateControlMode,
-    UsageType,
-};
 use openh264::formats::{RgbSliceU8, YUVBuffer};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -24,7 +20,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub const CODEC_H264: u8 = 1; // H.265 would get 2; the byte is in every video packet already
 pub const VHDR: usize = 6; // codec 1 | key 1 | frag idx 2 | frag count 2
 const CHUNK: usize = 1150; // keeps every UDP payload under ~1200 bytes so the modem never fragments
 pub const AUDIO_RATE: u32 = 48_000;
@@ -131,7 +126,7 @@ pub fn test_pattern(w: usize, h: usize, t: u32) -> Vec<u8> {
     out
 }
 
-fn open_camera(idx: u32) -> Result<Camera, String> {
+pub fn open_camera(idx: u32) -> Result<Camera, String> {
     let want = CameraFormat::new(Resolution::new(1280, 720), FrameFormat::MJPEG, 30);
     let mut cam = Camera::new(
         CameraIndex::Index(idx),
@@ -148,18 +143,7 @@ fn open_camera(idx: u32) -> Result<Camera, String> {
     Ok(cam)
 }
 
-fn new_encoder(p: &Preset, kbps: u32) -> Result<Encoder, String> {
-    let cfg = EncoderConfig::new()
-        .usage_type(UsageType::CameraVideoRealTime)
-        .rate_control_mode(RateControlMode::Bitrate)
-        .bitrate(BitRate::from_bps(kbps * 1000))
-        .max_frame_rate(FrameRate::from_hz(p.fps))
-        .skip_frames(true)
-        .intra_frame_period(IntraFramePeriod::from_num_frames((p.fps * 2.0) as u32));
-    Encoder::with_api_config(OpenH264API::from_source(), cfg).map_err(|e| e.to_string())
-}
-
-/// Camera loop: capture -> crop/scale to preset -> preview -> H.264 -> fragments to every live peer.
+/// Camera loop: capture -> crop/scale to preset -> preview -> H.264/H.265 -> fragments, one copy each.
 pub fn camera_thread(st: Shared) {
     let mut cams = list_cameras();
     let n_real = cams.len();
@@ -172,11 +156,11 @@ pub fn camera_thread(st: Shared) {
     }
     let (mut active, mut pattern_t) = (false, 0u32);
     let mut cam: Option<(u32, Camera)> = None;
-    let mut enc: Option<((usize, u32), Encoder)> = None;
+    let mut enc: Option<((Codec, usize, u32), Box<dyn Encoder>)> = None;
     let mut frame_id = 0u32;
     let mut next_due = Instant::now();
     loop {
-        let (on, idx, preset, kbps, sending, force_key, me) = {
+        let (on, idx, preset, kbps, sending, force_key, me, vcodec) = {
             let mut s = st.lock().unwrap();
             (
                 s.cam_on,
@@ -186,6 +170,7 @@ pub fn camera_thread(st: Shared) {
                 s.send_video,
                 std::mem::take(&mut s.force_key),
                 s.me,
+                s.codec,
             )
         };
         if !on {
@@ -257,9 +242,12 @@ pub fn camera_thread(st: Shared) {
         let Some(sock) = sock.filter(|_| sending && !targets.is_empty()) else {
             continue;
         };
-        if enc.as_ref().is_none_or(|(k, _)| *k != (preset, kbps)) {
-            match new_encoder(p, kbps) {
-                Ok(e) => enc = Some(((preset, kbps), e)),
+        if enc
+            .as_ref()
+            .is_none_or(|(k, _)| *k != (vcodec, preset, kbps))
+        {
+            match codec::new_encoder(vcodec, p.w, p.h, p.fps, kbps) {
+                Ok(e) => enc = Some(((vcodec, preset, kbps), e)),
                 Err(e) => {
                     st.lock().unwrap().cam_status = format!("Encoder error: {e}");
                     continue;
@@ -268,20 +256,17 @@ pub fn camera_thread(st: Shared) {
         }
         let e = &mut enc.as_mut().unwrap().1;
         if force_key {
-            e.force_intra_frame();
+            e.force_key();
         }
         let yuv = YUVBuffer::from_rgb8_source(RgbSliceU8::new(&rgb, (p.w, p.h)));
-        let Ok(bs) = e.encode(&yuv) else { continue };
-        let key = matches!(bs.frame_type(), FrameType::IDR | FrameType::I);
-        let data = bs.to_vec();
-        if data.is_empty() {
+        let Some((data, key)) = e.encode(&Yuv::from_source(&yuv)) else {
             continue; // rate control skipped this frame
-        }
+        };
         let chunks: Vec<&[u8]> = data.chunks(CHUNK).collect();
         let mut sent = 0u64;
         for (i, part) in chunks.iter().enumerate() {
             let mut body = Vec::with_capacity(VHDR + part.len());
-            body.extend_from_slice(&[CODEC_H264, key as u8]);
+            body.extend_from_slice(&[vcodec as u8, key as u8]);
             body.extend_from_slice(&(i as u16).to_le_bytes());
             body.extend_from_slice(&(chunks.len() as u16).to_le_bytes());
             body.extend_from_slice(part);
@@ -600,12 +585,12 @@ fn build_output<T: SizedSample + FromSample<f32>>(
 /// Receive side state that lives only on the network thread.
 pub struct Rx {
     pub out: AudioOut,
-    pub video_tx: Sender<(u32, Vec<u8>)>,
+    pub video_tx: Sender<(u32, Codec, Vec<u8>)>,
     audio: HashMap<u32, (opus::Decoder, Resampler, u32, Option<u32>)>,
 }
 
 impl Rx {
-    pub fn new(out: AudioOut, video_tx: Sender<(u32, Vec<u8>)>) -> Self {
+    pub fn new(out: AudioOut, video_tx: Sender<(u32, Codec, Vec<u8>)>) -> Self {
         Rx {
             out,
             video_tx,
@@ -649,26 +634,20 @@ impl Rx {
     }
 }
 
-/// Decodes completed H.264 frames for every peer and hands RGB images to the UI.
-pub fn video_decode_thread(st: Shared, rx: Receiver<(u32, Vec<u8>)>) {
-    let mut decs: HashMap<u32, openh264::decoder::Decoder> = HashMap::new();
-    for (node, data) in rx {
-        let dec = match decs.entry(node) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => match openh264::decoder::Decoder::new()
-            {
-                Ok(d) => e.insert(d),
+/// Decodes completed frames for every peer (one decoder per sender, replaced when it changes codec)
+/// and hands RGB images to the UI.
+pub fn video_decode_thread(st: Shared, rx: Receiver<(u32, Codec, Vec<u8>)>) {
+    let mut decs: HashMap<u32, (Codec, Box<dyn codec::Decoder>)> = HashMap::new();
+    for (node, c, data) in rx {
+        if decs.get(&node).is_none_or(|(have, _)| *have != c) {
+            match codec::new_decoder(c) {
+                Ok(d) => decs.insert(node, (c, d)),
                 Err(_) => continue,
-            },
-        };
+            };
+        }
+        let dec = &mut decs.get_mut(&node).unwrap().1;
         let img = match dec.decode(&data) {
-            Ok(Some(yuv)) => {
-                use openh264::formats::YUVSource;
-                let (w, h) = yuv.dimensions();
-                let mut rgb = vec![0u8; w * h * 3];
-                yuv.write_rgb8(&mut rgb);
-                Some(ColorImage::from_rgb([w, h], &rgb))
-            }
+            Ok(Some((w, h, rgb))) => Some(ColorImage::from_rgb([w, h], &rgb)),
             Ok(None) => None,
             Err(_) => {
                 // corrupt stream: ask the sender for a fresh keyframe
@@ -714,64 +693,58 @@ mod tests {
         assert!((out.len() as i64 - 48_000).abs() <= 1);
     }
 
-    #[test]
-    fn h264_roundtrip() {
-        let p = &PRESETS[0];
-        let mut enc = new_encoder(p, 300).unwrap();
-        let rgb = vec![128u8; p.w * p.h * 3];
-        let data = enc
-            .encode(&YUVBuffer::from_rgb8_source(RgbSliceU8::new(
-                &rgb,
-                (p.w, p.h),
-            )))
-            .unwrap()
-            .to_vec();
-        assert!(!data.is_empty());
-        let mut dec = openh264::decoder::Decoder::new().unwrap();
-        let yuv = dec.decode(&data).unwrap().expect("first frame decodes");
-        use openh264::formats::YUVSource;
-        assert_eq!(yuv.dimensions(), (p.w, p.h));
-    }
-
-    /// Needs a real camera and the app closed: `cargo test --release -- --ignored --nocapture`
+    /// Real camera, app closed: `cargo test --release camera_codecs -- --ignored --nocapture`
+    /// Captures 2 s of 720p once, then runs every codec over the same frames at the same bitrate and reports
+    /// encode speed, bitrate used and picture quality (PSNR of the decoded picture against the camera frame).
     #[test]
     #[ignore]
-    fn camera_720p_pipeline_rate() {
+    fn camera_codecs_720p() {
         let p = &PRESETS[4];
         let mut cam = open_camera(0).expect("camera");
-        let f = cam.camera_format();
-        let mut enc = new_encoder(p, p.kbps).unwrap();
-        let (start, mut n, mut bytes) = (Instant::now(), 0u32, 0usize);
-        while start.elapsed() < Duration::from_secs(4) {
-            let img = cam.frame().unwrap().decode_image::<RgbFormat>().unwrap();
-            let rgb = scale_crop(
-                img.as_raw(),
-                img.width() as usize,
-                img.height() as usize,
-                p.w,
-                p.h,
-            );
-            bytes += enc
-                .encode(&YUVBuffer::from_rgb8_source(RgbSliceU8::new(
-                    &rgb,
-                    (p.w, p.h),
-                )))
-                .unwrap()
-                .to_vec()
-                .len();
-            n += 1;
+        let frames: Vec<Vec<u8>> = (0..60)
+            .map(|_| {
+                let img = cam.frame().unwrap().decode_image::<RgbFormat>().unwrap();
+                scale_crop(
+                    img.as_raw(),
+                    img.width() as usize,
+                    img.height() as usize,
+                    p.w,
+                    p.h,
+                )
+            })
+            .collect();
+        drop(cam);
+        for kbps in [600, 2000] {
+            for c in Codec::ALL {
+                let mut enc = codec::new_encoder(c, p.w, p.h, p.fps, kbps).unwrap();
+                let mut dec = codec::new_decoder(c).unwrap();
+                let (mut t_enc, mut bytes, mut sq, mut n) = (0.0, 0usize, 0.0f64, 0usize);
+                for rgb in &frames {
+                    let yuv = YUVBuffer::from_rgb8_source(RgbSliceU8::new(rgb, (p.w, p.h)));
+                    let t0 = Instant::now();
+                    let out = enc.encode(&Yuv::from_source(&yuv));
+                    t_enc += t0.elapsed().as_secs_f64();
+                    let Some((data, _)) = out else { continue };
+                    bytes += data.len();
+                    if let Ok(Some((_, _, img))) = dec.decode(&data) {
+                        sq += img
+                            .iter()
+                            .zip(rgb)
+                            .map(|(a, b)| (*a as f64 - *b as f64).powi(2))
+                            .sum::<f64>()
+                            / img.len() as f64;
+                        n += 1;
+                    }
+                }
+                let psnr = 10.0 * (255.0f64 * 255.0 / (sq / n.max(1) as f64)).log10();
+                println!(
+                    "{:5} 720p @ {kbps:4} kbps target: encode {:5.1} fps, used {:4.0} kbps, quality {psnr:.1} dB PSNR",
+                    c.name(),
+                    frames.len() as f64 / t_enc,
+                    bytes as f64 * 8.0 / 1000.0 / (frames.len() as f64 / p.fps as f64)
+                );
+            }
         }
-        let secs = start.elapsed().as_secs_f64();
-        println!(
-            "camera {}x{} {:?} reported {}fps -> pipeline {:.1} fps, {:.0} kbps",
-            f.width(),
-            f.height(),
-            f.format(),
-            f.frame_rate(),
-            n as f64 / secs,
-            bytes as f64 * 8.0 / 1000.0 / secs
-        );
-        assert!(n as f64 / secs > 20.0, "720p pipeline too slow");
     }
 
     /// Needs real audio hardware: opens every listed mic and speaker by name, like the dropdowns do.

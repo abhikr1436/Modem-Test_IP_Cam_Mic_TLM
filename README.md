@@ -18,7 +18,7 @@ Get `LW-Mesh-Tester.exe` from [Releases](../../releases). It is a single file: n
 1. Give the Ethernet port going to the RF modem a static IP on the same subnet on every laptop, e.g. `192.168.10.1`, `192.168.10.2`, mask `255.255.255.0`.
 2. Run `LW-Mesh-Tester.exe`. When Windows Firewall asks, allow it on Private networks.
 3. Every stream goes **once** to the broadcast address `192.168.10.255`; the RF modem delivers it to every node. Other laptops appear in **Network → Laptops heard** within about 2 s.
-4. **Media** panel: pick camera (or *Test pattern*), quality 144p–720p, mic, speaker; tick *Camera on*, *Send video*, *Send audio*.
+4. **Media** panel: pick camera (or *Test pattern*), quality 144p–720p, codec (H.264 or H.265), mic, speaker; tick *Camera on*, *Send video*, *Send audio*.
 5. **Text** panel: send messages with delivery receipts, or tick *Send periodically* to repeat a message every N ms (5–60 000).
 6. **Link test & stats**: send dummy packets at a set rate to find the link's real capacity; per-peer loss, jitter, RTT, kbps and fps.
 
@@ -28,7 +28,7 @@ One laptop only? Tick **Loopback test** to run the whole encode → UDP → deco
 
 | Area | What it does |
 | --- | --- |
-| Video | H.264 (OpenH264), presets 144p / 240p / 360p / 480p / 720p, bitrate 50–4000 kbps, keyframe recovery after loss |
+| Video | H.264 (OpenH264) or H.265 (x265 / libde265), chosen per sender and decoded automatically; presets 144p / 240p / 360p / 480p / 720p, bitrate 50–4000 kbps, keyframe recovery after loss |
 | Audio | Opus 24 kbps, 20 ms frames, in-band FEC, loss concealment, jitter buffer, multi-sender mixing, selectable mic and speaker |
 | Text | Reliable chat (ACK + retry, delivery receipts) and periodic text with ACK %, ACK RTT, receive loss and interval |
 | Ports | One port for everything (5004) or a separate UDP port per stream so the modem can prioritise by port: Control 5004, Video 5006, Audio 5008, Text 5010, Link test 5012 (all editable, applied live) |
@@ -42,16 +42,21 @@ Every packet is one UDP datagram: a 21-byte little-endian header (`LWM2` magic, 
 
 ## Build from source
 
-Requires the Rust MSVC toolchain, Visual Studio C++ build tools and CMake (build machine only).
+Requires the Rust MSVC toolchain, Visual Studio C++ build tools, CMake, Ninja and NASM (build machine only). The H.265 libraries are git submodules, so clone with submodules:
 
 ```
+git clone --recursive https://github.com/abhikr1436/Modem-Test_IP_Cam_Mic_TLM.git   # or: git submodule update --init
 cargo build --release      # target/release/lwmesh.exe
 cargo test --release       # unit tests
 cargo test --release -- --ignored --nocapture   # hardware tests: real camera + every audio device
 ```
 
-The C runtime is linked statically (`.cargo/config.toml`), and OpenH264, Opus and mozjpeg are compiled in, so the exe depends only on DLLs that ship with Windows.
+The C runtime is linked statically (`.cargo/config.toml`), and OpenH264, x265, libde265, Opus and mozjpeg are compiled in (`build.rs` builds x265 and libde265 with CMake), so the exe depends only on DLLs that ship with Windows.
 
 ## Limitations
 
-No encryption or authentication; radios often send broadcast frames without link-layer retries (measure with the link test); IPv4 only; all laptops must run the same build.
+No encryption or authentication; radios often send broadcast frames without link-layer retries (measure with the link test); in real-time zero-latency mode H.265 saved only 3–6 % bitrate over H.264 on a static indoor scene (compare both on your link); IPv4 only; all laptops must run the same build.
+
+## Licence
+
+GPL-3.0 (see [LICENSE](LICENSE)), because the exe links x265 (GPL-2.0-or-later) and libde265 (LGPL-3.0). Other components: OpenH264 (BSD-2-Clause), Opus (BSD-3-Clause), mozjpeg (IJG/BSD), Rust crates under MIT/Apache-2.0.

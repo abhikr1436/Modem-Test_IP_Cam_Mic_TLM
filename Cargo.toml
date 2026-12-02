@@ -1,6 +1,6 @@
 ﻿[package]
 name = "lwmesh"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 
 [dependencies]
@@ -11,3 +11,7 @@ nokhwa = { version = "0.10.11", features = ["input-native"] }
 openh264 = "0.9.10"
 opus = "0.4.0"
 socket2 = "0.6.5"
+
+[build-dependencies]
+cc = "1.12.0"
+cmake = "0.1.58"

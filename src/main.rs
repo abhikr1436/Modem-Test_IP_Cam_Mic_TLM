@@ -4,11 +4,13 @@
 //! so the modem can prioritise by port (see docs: Technical Report §2).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod codec;
 mod media;
 
+use codec::Codec;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use egui_plot::{Legend, Line, Plot, PlotPoints};
-use media::{AudioDevices, CODEC_H264, PRESETS, Rx, VHDR};
+use media::{AudioDevices, PRESETS, Rx, VHDR};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::Ordering;
@@ -281,6 +283,7 @@ pub struct Peer {
     last_keyreq: Option<Instant>,
     pub video: Option<ColorImage>,
     pub frames: u64,
+    vcodec: Option<Codec>, // codec of the video this peer sends
     ptext: PeriodicRx,
     // my periodic text as acknowledged by this peer
     p_acked: u64,
@@ -319,9 +322,17 @@ impl Peer {
 
     /// Collect fragments of one encoded frame; hand complete frames to the decoder.
     /// After any loss, frames are dropped until the next keyframe so the picture never smears.
-    fn on_video(&mut self, node: u32, fid: u32, body: &[u8], tx: &Sender<(u32, Vec<u8>)>) {
-        if body.len() < VHDR || body[0] != CODEC_H264 {
+    fn on_video(&mut self, node: u32, fid: u32, body: &[u8], tx: &Sender<(u32, Codec, Vec<u8>)>) {
+        if body.len() < VHDR {
             return;
+        }
+        let Some(codec) = Codec::from_byte(body[0]) else {
+            return;
+        }; // unknown codec: drop
+        if self.vcodec != Some(codec) {
+            // sender switched codec: start over and wait for its first keyframe
+            self.vcodec = Some(codec);
+            self.asm_started = false;
         }
         let key = body[1] != 0;
         let idx = u16::from_le_bytes([body[2], body[3]]) as usize;
@@ -364,7 +375,7 @@ impl Peer {
         }
         self.wait_key = false;
         let frame: Vec<u8> = self.asm_parts.iter().flatten().flatten().copied().collect();
-        let _ = tx.send((node, frame));
+        let _ = tx.send((node, codec, frame));
     }
 }
 
@@ -417,6 +428,7 @@ pub struct State {
     pub cam_status: String,
     pub preset: usize,
     pub video_kbps: u32,
+    pub codec: Codec,
     pub send_video: bool,
     pub send_audio: bool,
     pub force_key: bool,
@@ -467,6 +479,7 @@ impl State {
             cam_status: "Camera off".into(),
             preset: 2,
             video_kbps: PRESETS[2].kbps,
+            codec: Codec::H264,
             send_video: false,
             send_audio: false,
             force_key: false,
@@ -868,7 +881,7 @@ fn parse5<T: std::str::FromStr>(v: &str) -> Option<[T; 5]> {
 
 fn config_text(s: &State, a: &AudioDevices) -> String {
     format!(
-        "name={}\nbind_ip={}\nsingle_port={}\nrx_ports={}\ntx_ports={}\nsend_to={}\ncamera={}\npreset={}\nvideo_kbps={}\ntext_period_ms={}\nmic={}\nspeaker={}\n",
+        "name={}\nbind_ip={}\nsingle_port={}\nrx_ports={}\ntx_ports={}\nsend_to={}\ncamera={}\npreset={}\nvideo_kbps={}\ncodec={}\ntext_period_ms={}\nmic={}\nspeaker={}\n",
         s.name,
         s.bind_ip,
         s.ports.single as u8,
@@ -881,6 +894,7 @@ fn config_text(s: &State, a: &AudioDevices) -> String {
             .unwrap_or_default(),
         s.preset,
         s.video_kbps,
+        s.codec.name(),
         s.p_period_ms,
         a.mic_sel.clone().unwrap_or_default(),
         a.spk_sel.clone().unwrap_or_default(),
@@ -898,6 +912,12 @@ fn apply_config(s: &mut State, text: &str) -> (Option<String>, Option<String>) {
         };
         match k.trim() {
             "name" if !v.is_empty() => s.name = v.into(),
+            "codec" => {
+                s.codec = Codec::ALL
+                    .into_iter()
+                    .find(|c| c.name() == v.trim())
+                    .unwrap_or(s.codec)
+            }
             "bind_ip" => s.bind_ip = v.trim().into(),
             "single_port" => s.ports.single = flag(v),
             "rx_ports" => s.ports.rx = parse5(v).unwrap_or(s.ports.rx),
@@ -1158,11 +1178,15 @@ impl eframe::App for App {
                     .text("video kbps"),
             );
             egui::ComboBox::from_label("Codec")
-                .selected_text("H.264")
+                .selected_text(s.codec.name())
                 .show_ui(ui, |ui| {
-                    let _ = ui.selectable_label(true, "H.264");
-                    ui.add_enabled(false, egui::Button::new("H.265 (not built in)"));
-                });
+                    for c in Codec::ALL {
+                        ui.selectable_value(&mut s.codec, c, c.name());
+                    }
+                    ui.add_enabled(false, egui::Button::new("AV1 (not built in)"));
+                })
+                .response
+                .on_hover_text("H.265 needs about 30-50 % less bitrate than H.264 for the same picture, at more CPU. Receivers decode either automatically.");
             ui.checkbox(&mut s.send_video, "Send video");
             ui.checkbox(&mut s.send_audio, "Send audio (Opus 24 kbps)");
             let a = &mut self.audio;
@@ -1331,8 +1355,9 @@ fn video_tab(ui: &mut egui::Ui, s: &State, textures: &HashMap<u32, TextureHandle
                 ui.vertical(|ui| {
                     ui.add(egui::Image::new(&textures[id]).max_size(egui::vec2(tile_w, tile_w * 9.0 / 16.0)));
                     ui.label(format!(
-                        "{}   {:.0} fps  video {:.0} kbps  audio {:.0} kbps  lost frames {}  RTT {:.0} ms",
+                        "{}   {}  {:.0} fps  video {:.0} kbps  audio {:.0} kbps  lost frames {}  RTT {:.0} ms",
                         p.label(*id),
+                        p.vcodec.map_or("", Codec::name),
                         p.fps,
                         p.v_kbps,
                         p.a_kbps,
@@ -1728,6 +1753,7 @@ mod tests {
             to: ["10.1.1.255".parse().unwrap(); 5],
         };
         s.bind_ip = "192.168.10.1".into();
+        s.codec = Codec::H265;
         let (tx, _rx) = mpsc::channel();
         let text = config_text(&s, &AudioDevices::new(tx, Some("Mic X".into()), None));
         let mut t = State::new();
@@ -1743,6 +1769,7 @@ mod tests {
         );
         assert_eq!((mic.as_deref(), spk), (Some("Mic X"), None));
         assert_eq!(t.preset, 2); // out of range ignored
+        assert_eq!(t.codec, Codec::H265);
     }
 
     #[test]
@@ -1782,8 +1809,41 @@ mod tests {
         assert_eq!((p.rx_pkts, p.reordered), (1, 0));
     }
 
+    #[test]
+    fn decode_thread_follows_a_codec_switch() {
+        use openh264::formats::{RgbSliceU8, YUVBuffer};
+        let st: Shared = Arc::new(Mutex::new(State::new()));
+        st.lock().unwrap().peers.insert(7, Peer::default());
+        let (tx, rx) = mpsc::channel();
+        let st2 = st.clone();
+        let worker = thread::spawn(move || media::video_decode_thread(st2, rx));
+        let p = &PRESETS[0];
+        for c in [Codec::H264, Codec::H265, Codec::H264] {
+            let mut enc = codec::new_encoder(c, p.w, p.h, p.fps, 300).unwrap();
+            enc.force_key();
+            for t in 0..5 {
+                let rgb = media::test_pattern(p.w, p.h, t);
+                let yuv = YUVBuffer::from_rgb8_source(RgbSliceU8::new(&rgb, (p.w, p.h)));
+                if let Some((data, _)) = enc.encode(&codec::Yuv::from_source(&yuv)) {
+                    tx.send((7, c, data)).unwrap();
+                }
+            }
+        }
+        drop(tx);
+        worker.join().unwrap();
+        let s = st.lock().unwrap();
+        let peer = &s.peers[&7];
+        assert!(
+            peer.frames >= 14,
+            "only {} of 15 frames decoded across the switches",
+            peer.frames
+        );
+        assert!(!peer.wait_key);
+        assert_eq!(peer.video.as_ref().map(|v| v.resolution()), Some([p.w, p.h]));
+    }
+
     fn frag(key: bool, idx: u16, cnt: u16, data: &[u8]) -> Vec<u8> {
-        let mut b = vec![CODEC_H264, key as u8];
+        let mut b = vec![Codec::H264 as u8, key as u8];
         b.extend_from_slice(&idx.to_le_bytes());
         b.extend_from_slice(&cnt.to_le_bytes());
         b.extend_from_slice(data);
@@ -1798,17 +1858,17 @@ mod tests {
         p.on_video(1, 0, &frag(true, 1, 2, b"cd"), &tx);
         p.on_video(1, 0, &frag(true, 0, 2, b"ab"), &tx);
         p.on_video(1, 0, &frag(true, 0, 2, b"ab"), &tx); // duplicate ignored
-        assert_eq!(rx.try_recv().unwrap(), (1, b"abcd".to_vec()));
+        assert_eq!(rx.try_recv().unwrap(), (1, Codec::H264, b"abcd".to_vec()));
         // frame 1 loses a fragment, frame 2 (P-frame) must be dropped, frame 3 (key) delivered
         p.on_video(1, 1, &frag(false, 0, 2, b"x"), &tx);
         p.on_video(1, 2, &frag(false, 0, 1, b"p"), &tx);
         assert!(p.wait_key && rx.try_recv().is_err());
         assert_eq!(p.vlost, 1);
         p.on_video(1, 3, &frag(true, 0, 1, b"k"), &tx);
-        assert_eq!(rx.try_recv().unwrap(), (1, b"k".to_vec()));
+        assert_eq!(rx.try_recv().unwrap(), (1, Codec::H264, b"k".to_vec()));
         assert!(!p.wait_key);
         // garbage never panics
-        p.on_video(1, 4, &[CODEC_H264, 0, 5, 0, 1, 0], &tx);
+        p.on_video(1, 4, &[Codec::H264 as u8, 0, 5, 0, 1, 0], &tx);
         p.on_video(1, 4, &[9, 9], &tx);
     }
 }
