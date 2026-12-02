@@ -1,6 +1,7 @@
-//! LW-Mesh RF modem tester: peer discovery, video (H.264), audio (Opus), reliable text, UDP link test + stats.
-//! The RF modems act as a transparent Ethernet bridge; every laptop runs the same exe.
-//! Each stream can use its own UDP port so the modem can prioritise by port (see docs: Technical Report §2).
+//! LW-Mesh RF modem tester: video (H.264), audio (Opus), reliable + periodic text, UDP link test + stats.
+//! The laptop hands exactly ONE copy of each packet to its own RF modem; the modem delivers it over RF.
+//! Each stream has its own send-to address (default: the subnet broadcast) and may use its own UDP port
+//! so the modem can prioritise by port (see docs: Technical Report §2).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod media;
@@ -31,9 +32,11 @@ const PTEXT: u8 = 10; // periodic text: own counter, ACKed but never retried, no
 const PACK: u8 = 11; // ACK for PTEXT (separate from ACK so the two ID spaces never collide)
 const PERIOD_MS: std::ops::RangeInclusive<u32> = 5..=60_000;
 const MAX_TRIES: u32 = 8;
+const ACK_WINDOW: Duration = Duration::from_secs(5);
 const STALE: Duration = Duration::from_secs(5);
+const DEFAULT_TO: Ipv4Addr = Ipv4Addr::new(192, 168, 10, 255);
 
-/// The five traffic classes; each may have its own UDP port.
+/// The five traffic classes; each may have its own UDP port and send-to address.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stream {
     Ctrl = 0,
@@ -43,7 +46,7 @@ pub enum Stream {
     Test = 4,
 }
 const STREAMS: [(Stream, &str); 5] = [
-    (Stream::Ctrl, "Control (beacon, ping, keyframe req.)"),
+    (Stream::Ctrl, "Control (beacon, ping)"),
     (Stream::Video, "Video"),
     (Stream::Audio, "Audio"),
     (Stream::Text, "Text"),
@@ -51,28 +54,35 @@ const STREAMS: [(Stream, &str); 5] = [
 ];
 const DEFAULT_PORTS: [u16; 5] = [5004, 5006, 5008, 5010, 5012];
 
-/// Receive (listen) ports and default destination ports, per stream.
+/// Per stream: local receive port, and the ONE address + port its packets are sent to.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Ports {
     single: bool,
     rx: [u16; 5],
     tx: [u16; 5],
+    to: [Ipv4Addr; 5],
 }
 
 impl Ports {
-    fn rx(&self, s: Stream) -> u16 {
-        if self.single {
-            self.rx[0]
-        } else {
-            self.rx[s as usize]
+    fn default_plan() -> Self {
+        Ports {
+            single: true,
+            rx: DEFAULT_PORTS,
+            tx: DEFAULT_PORTS,
+            to: [DEFAULT_TO; 5],
         }
     }
+    fn i(&self, s: Stream) -> usize {
+        if self.single { 0 } else { s as usize }
+    }
+    fn rx(&self, s: Stream) -> u16 {
+        self.rx[self.i(s)]
+    }
     fn tx(&self, s: Stream) -> u16 {
-        if self.single {
-            self.tx[0]
-        } else {
-            self.tx[s as usize]
-        }
+        self.tx[self.i(s)]
+    }
+    fn to(&self, s: Stream) -> Ipv4Addr {
+        self.to[self.i(s)]
     }
     fn rx_all(&self) -> [u16; 5] {
         STREAMS.map(|(s, _)| self.rx(s))
@@ -196,42 +206,6 @@ impl Probe {
     }
 }
 
-#[derive(Default)]
-pub struct Peer {
-    name: String,
-    ip: Option<IpAddr>,
-    ports: Option<[u16; 5]>, // receive ports it advertised in its beacon
-    last_seen: Option<Instant>,
-    rtt_ms: f64,
-    probe: Probe,
-    kbps: f64,
-    loss_pct: f64,
-    hist_kbps: VecDeque<[f64; 2]>,
-    hist_loss: VecDeque<[f64; 2]>,
-    // media rates (peer -> me)
-    vbytes: u64,
-    abytes: u64,
-    win_v: u64,
-    win_a: u64,
-    win_frames: u64,
-    v_kbps: f64,
-    a_kbps: f64,
-    fps: f64,
-    vlost: u64,
-    // video frame reassembly
-    asm_started: bool,
-    asm_done: bool,
-    asm_id: u32,
-    asm_key: bool,
-    asm_got: usize,
-    asm_parts: Vec<Option<Vec<u8>>>,
-    pub wait_key: bool,
-    last_keyreq: Option<Instant>,
-    pub video: Option<ColorImage>,
-    pub frames: u64,
-    ptext: PeriodicRx,
-}
-
 /// What arrived of a peer's periodic text (peer -> me).
 #[derive(Default)]
 struct PeriodicRx {
@@ -272,6 +246,45 @@ impl PeriodicRx {
         let expected = (self.max - self.first + 1).max(1) as f64;
         (1.0 - self.rx as f64 / expected).max(0.0) * 100.0
     }
+}
+
+#[derive(Default)]
+pub struct Peer {
+    name: String,
+    ip: Option<IpAddr>,
+    ports: Option<[u16; 5]>, // receive ports it advertised in its beacon
+    last_seen: Option<Instant>,
+    rtt_ms: f64,
+    probe: Probe,
+    kbps: f64,
+    loss_pct: f64,
+    hist_kbps: VecDeque<[f64; 2]>,
+    hist_loss: VecDeque<[f64; 2]>,
+    // media rates (peer -> me)
+    vbytes: u64,
+    abytes: u64,
+    win_v: u64,
+    win_a: u64,
+    win_frames: u64,
+    v_kbps: f64,
+    a_kbps: f64,
+    fps: f64,
+    vlost: u64,
+    // video frame reassembly
+    asm_started: bool,
+    asm_done: bool,
+    asm_id: u32,
+    asm_key: bool,
+    asm_got: usize,
+    asm_parts: Vec<Option<Vec<u8>>>,
+    pub wait_key: bool,
+    last_keyreq: Option<Instant>,
+    pub video: Option<ColorImage>,
+    pub frames: u64,
+    ptext: PeriodicRx,
+    // my periodic text as acknowledged by this peer
+    p_acked: u64,
+    p_rtt_ms: f64,
 }
 
 impl Peer {
@@ -355,14 +368,6 @@ impl Peer {
     }
 }
 
-/// One row of the routing matrix: which streams go to this IP.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Dest {
-    ip: IpAddr,
-    on: [bool; 5], // indexed by Stream; Ctrl is unused (beacons always go to every row)
-    auto: bool,    // added by discovery: skipped while its peer is silent
-}
-
 struct Chat {
     from: String,
     text: String,
@@ -370,12 +375,16 @@ struct Chat {
     targets: usize,
 }
 
+/// A sent text message: re-sent (one copy) until every expected laptop has ACKed, or MAX_TRIES.
 struct Pending {
     buf: Vec<u8>,
     to: SocketAddr,
     tries: u32,
     last: Instant,
+    born: Instant,
     chat: usize,
+    expect: HashSet<IpAddr>,
+    acked: HashSet<IpAddr>,
 }
 
 pub struct State {
@@ -384,18 +393,15 @@ pub struct State {
     // network
     bind_ip: String,
     bound_ip: Option<Ipv4Addr>,
-    bcast: String,
     ports: Ports,
     socks: HashMap<u16, Arc<UdpSocket>>, // keyed by local port
     net_status: String,
-    dests: Vec<Dest>,
-    auto_add: bool,
     loopback: bool,
     pub peers: HashMap<u32, Peer>,
     // text
     chat: Vec<Chat>,
-    pending: HashMap<(u32, IpAddr), Pending>, // (message id, destination)
-    seen: HashSet<(u32, u32)>,                // (node, message id) already shown
+    pending: HashMap<u32, Pending>, // by message id
+    seen: HashSet<(u32, u32)>,      // (node, message id) already shown
     next_seq: u32,
     // link test
     running: bool,
@@ -425,9 +431,7 @@ pub struct State {
     p_text: String,
     p_seq: u32,
     p_sent: u64,
-    p_acked: u64,
-    p_rtt_ms: f64,
-    p_inflight: HashMap<(u32, IpAddr), Instant>,
+    p_inflight: HashMap<u32, Instant>, // message id -> send time, kept for ACK_WINDOW
 }
 
 impl State {
@@ -442,16 +446,9 @@ impl State {
             name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "laptop".into()),
             bind_ip: "0.0.0.0".into(),
             bound_ip: None,
-            bcast: "192.168.10.255".into(),
-            ports: Ports {
-                single: true,
-                rx: DEFAULT_PORTS,
-                tx: DEFAULT_PORTS,
-            },
+            ports: Ports::default_plan(),
             socks: HashMap::new(),
             net_status: String::new(),
-            dests: vec![],
-            auto_add: true,
             loopback: false,
             peers: HashMap::new(),
             chat: vec![],
@@ -483,8 +480,6 @@ impl State {
             p_text: String::new(),
             p_seq: 0,
             p_sent: 0,
-            p_acked: 0,
-            p_rtt_ms: 0.0,
             p_inflight: HashMap::new(),
         }
     }
@@ -494,7 +489,21 @@ impl State {
         self.socks.get(&self.ports.rx(s)).cloned()
     }
 
-    /// Port to reach `ip` on for stream `s`: what it advertised, else our destination-port plan.
+    /// The one address a stream goes to. Loopback test sends it back to this laptop instead.
+    fn dest(&self, s: Stream) -> SocketAddr {
+        if self.loopback {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, self.ports.rx(s)))
+        } else {
+            SocketAddr::from((self.ports.to(s), self.ports.tx(s)))
+        }
+    }
+
+    /// Socket + its single destination for one stream (a Vec so callers can loop uniformly).
+    pub fn route(&self, s: Stream) -> (Option<Arc<UdpSocket>>, Vec<SocketAddr>) {
+        (self.sock(s), vec![self.dest(s)])
+    }
+
+    /// Unicast reply port for a peer (keyframe request): what it advertised, else our plan.
     fn port_for(&self, ip: IpAddr, s: Stream) -> u16 {
         self.peers
             .values()
@@ -503,36 +512,19 @@ impl State {
             .map_or(self.ports.tx(s), |pp| pp[s as usize])
     }
 
-    /// Socket + destinations for one stream, from the routing matrix.
-    pub fn route(&self, s: Stream) -> (Option<Arc<UdpSocket>>, Vec<SocketAddr>) {
-        let alive = |ip: IpAddr| self.peers.values().any(|p| p.ip == Some(ip) && p.alive());
-        let targets = self
-            .dests
-            .iter()
-            .filter(|d| d.on[s as usize] && (!d.auto || alive(d.ip)))
-            .map(|d| SocketAddr::new(d.ip, self.port_for(d.ip, s)))
+    /// Which laptops should ACK a text sent to `to`: that one laptop if it is a known peer's IP,
+    /// otherwise (broadcast, or an address nobody announced) every peer heard recently.
+    fn text_expect(&self, to: SocketAddr) -> HashSet<IpAddr> {
+        let alive: HashSet<IpAddr> = self
+            .peers
+            .values()
+            .filter(|p| p.alive())
+            .filter_map(|p| p.ip)
             .collect();
-        (self.sock(s), targets)
-    }
-
-    fn add_dest(&mut self, ip: IpAddr, auto: bool) {
-        if !self.dests.iter().any(|d| d.ip == ip) {
-            self.dests.push(Dest {
-                ip,
-                on: [true; 5],
-                auto,
-            });
-        }
-    }
-
-    fn set_loopback(&mut self, on: bool) {
-        self.loopback = on;
-        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        if on {
-            self.add_dest(lo, false);
+        if alive.contains(&to.ip()) {
+            HashSet::from([to.ip()])
         } else {
-            self.dests.retain(|d| d.ip != lo);
-            self.peers.remove(&self.me);
+            alive
         }
     }
 }
@@ -549,9 +541,6 @@ fn on_packet(st: &mut State, rx: &mut Rx, sock: &UdpSocket, buf: &[u8], from: So
         return;
     }
     let now = now_us();
-    if kind == BEACON && st.auto_add {
-        st.add_dest(from.ip(), true);
-    }
     let p = st.peers.entry(node).or_default();
     p.ip = Some(from.ip());
     p.last_seen = Some(Instant::now());
@@ -595,8 +584,10 @@ fn on_packet(st: &mut State, rx: &mut Rx, sock: &UdpSocket, buf: &[u8], from: So
             }
         }
         ACK => {
-            if let Some(pd) = st.pending.remove(&(seq, from.ip())) {
-                st.chat[pd.chat].delivered += 1;
+            if let Some(pd) = st.pending.get_mut(&seq) {
+                if pd.acked.insert(from.ip()) {
+                    st.chat[pd.chat].delivered += 1;
+                }
             }
         }
         PTEXT => {
@@ -604,13 +595,13 @@ fn on_packet(st: &mut State, rx: &mut Rx, sock: &UdpSocket, buf: &[u8], from: So
             p.ptext.on_msg(seq, body, Instant::now());
         }
         PACK => {
-            if let Some(t) = st.p_inflight.remove(&(seq, from.ip())) {
-                st.p_acked += 1;
+            if let Some(t) = st.p_inflight.get(&seq) {
                 let rtt = t.elapsed().as_secs_f64() * 1000.0;
-                st.p_rtt_ms = if st.p_acked == 1 {
+                p.p_acked += 1;
+                p.p_rtt_ms = if p.p_acked == 1 {
                     rtt
                 } else {
-                    st.p_rtt_ms + (rtt - st.p_rtt_ms) / 8.0
+                    p.p_rtt_ms + (rtt - p.p_rtt_ms) / 8.0
                 };
             }
         }
@@ -702,7 +693,7 @@ fn apply_net(st: Shared, rx: SharedRx) {
 }
 
 fn spawn_workers(st: Shared) {
-    // ticker: beacons, pings, keyframe requests, text retries, per-second stats
+    // ticker: text retries, keyframe requests; every second beacon, ping, stats
     {
         let st = st.clone();
         thread::spawn(move || {
@@ -713,20 +704,21 @@ fn spawn_workers(st: Shared) {
                 let mut s = st.lock().unwrap();
                 let s = &mut *s;
                 if let Some(sock) = s.sock(Stream::Text) {
-                    for pd in s
-                        .pending
-                        .values_mut()
-                        .filter(|p| p.last.elapsed() > Duration::from_millis(500))
-                    {
-                        let _ = sock.send_to(&pd.buf, pd.to);
-                        pd.tries += 1;
-                        pd.last = Instant::now();
+                    for pd in s.pending.values_mut() {
+                        let missing = !pd.expect.is_subset(&pd.acked);
+                        if missing
+                            && pd.tries < MAX_TRIES
+                            && pd.last.elapsed() > Duration::from_millis(500)
+                        {
+                            let _ = sock.send_to(&pd.buf, pd.to); // still one copy
+                            pd.tries += 1;
+                            pd.last = Instant::now();
+                        }
                     }
                 }
-                s.pending.retain(|_, p| p.tries < MAX_TRIES);
-                // a periodic message not ACKed within 5 s counts as lost
-                s.p_inflight
-                    .retain(|_, t| t.elapsed() < Duration::from_secs(5));
+                // keep a message a while after its last send so late ACKs still count
+                s.pending.retain(|_, p| p.born.elapsed() < ACK_WINDOW);
+                s.p_inflight.retain(|_, t| t.elapsed() < ACK_WINDOW);
                 let Some(ctrl) = s.sock(Stream::Ctrl) else {
                     continue;
                 };
@@ -742,6 +734,7 @@ fn spawn_workers(st: Shared) {
                     .filter_map(|(id, p)| Some((*id, p.ip?)))
                     .collect();
                 for (id, ip) in wants_key {
+                    // a reply to one sender, so unicast to it
                     let _ =
                         ctrl.send_to(&keyreq, SocketAddr::new(ip, s.port_for(ip, Stream::Ctrl)));
                     s.peers.get_mut(&id).unwrap().last_keyreq = Some(Instant::now());
@@ -753,23 +746,13 @@ fn spawn_workers(st: Shared) {
                 last_sec = Instant::now();
                 s.tx_vkbps = std::mem::take(&mut s.tx_vbytes) as f64 * 8.0 / 1000.0 / secs;
                 s.tx_akbps = std::mem::take(&mut s.tx_abytes) as f64 * 8.0 / 1000.0 / secs;
-                let beacon = encode(BEACON, s.me, 0, 0, &beacon_body(&s.ports, &s.name));
-                let _ = ctrl.send_to(&beacon, (s.bcast.trim(), s.ports.tx(Stream::Ctrl)));
-                for d in &s.dests {
-                    let _ = ctrl.send_to(
-                        &beacon,
-                        SocketAddr::new(d.ip, s.port_for(d.ip, Stream::Ctrl)),
-                    );
-                }
-                let ping = encode(PING, s.me, 0, now_us(), &[]);
-                let pings: Vec<SocketAddr> = s
-                    .peers
-                    .values()
-                    .filter_map(|p| Some(SocketAddr::new(p.ip?, s.port_for(p.ip?, Stream::Ctrl))))
-                    .collect();
-                for a in pings {
-                    let _ = ctrl.send_to(&ping, a);
-                }
+                // one beacon and one ping per second; every laptop that hears the ping answers
+                let to = s.dest(Stream::Ctrl);
+                let _ = ctrl.send_to(
+                    &encode(BEACON, s.me, 0, 0, &beacon_body(&s.ports, &s.name)),
+                    to,
+                );
+                let _ = ctrl.send_to(&encode(PING, s.me, 0, now_us(), &[]), to);
                 let t = start.elapsed().as_secs_f64();
                 for p in s.peers.values_mut() {
                     p.tick(t);
@@ -785,10 +768,8 @@ fn spawn_workers(st: Shared) {
             loop {
                 thread::sleep(Duration::from_millis(1));
                 let mut s = st.lock().unwrap();
-                let (sock, targets) = s.route(Stream::Text);
-                let Some(sock) =
-                    sock.filter(|_| s.p_on && !s.p_text.is_empty() && !targets.is_empty())
-                else {
+                let (sock, to) = (s.sock(Stream::Text), s.dest(Stream::Text));
+                let Some(sock) = sock.filter(|_| s.p_on && !s.p_text.is_empty()) else {
                     start = None;
                     continue;
                 };
@@ -803,12 +784,12 @@ fn spawn_workers(st: Shared) {
                 slot = due;
                 let seq = s.p_seq;
                 s.p_seq = s.p_seq.wrapping_add(1);
-                let pkt = encode(PTEXT, s.me, seq, now_us(), s.p_text.as_bytes());
-                for to in targets {
-                    if sock.send_to(&pkt, to).is_ok() {
-                        s.p_sent += 1;
-                        s.p_inflight.insert((seq, to.ip()), Instant::now());
-                    }
+                if sock
+                    .send_to(&encode(PTEXT, s.me, seq, now_us(), s.p_text.as_bytes()), to)
+                    .is_ok()
+                {
+                    s.p_sent += 1;
+                    s.p_inflight.insert(seq, Instant::now());
                 }
             }
         });
@@ -819,18 +800,19 @@ fn spawn_workers(st: Shared) {
         let (mut sec_bytes, mut sec_start) = (0u64, Instant::now());
         loop {
             thread::sleep(Duration::from_millis(1));
-            let (running, me, run, (sock, targets), size, rate) = {
+            let (running, me, run, sock, to, size, rate) = {
                 let s = st.lock().unwrap();
                 (
                     s.running,
                     s.me,
                     s.run_id,
-                    s.route(Stream::Test),
+                    s.sock(Stream::Test),
+                    s.dest(Stream::Test),
                     s.size,
                     s.rate_kbps,
                 )
             };
-            let Some(sock) = sock.filter(|_| running && !targets.is_empty()) else {
+            let Some(sock) = sock.filter(|_| running) else {
                 start = None;
                 st.lock().unwrap().tx_kbps = 0.0;
                 thread::sleep(Duration::from_millis(50));
@@ -848,10 +830,8 @@ fn spawn_workers(st: Shared) {
             body[..4].copy_from_slice(&run.to_le_bytes());
             for _ in 0..owed.min(50) {
                 let pkt = encode(PROBE, me, seq, now_us(), &body);
-                for a in &targets {
-                    if sock.send_to(&pkt, a).is_ok() {
-                        sec_bytes += pkt.len() as u64;
-                    }
+                if sock.send_to(&pkt, to).is_ok() {
+                    sec_bytes += pkt.len() as u64;
                 }
                 seq += 1;
             }
@@ -874,12 +854,12 @@ fn cfg_path() -> std::path::PathBuf {
         .unwrap_or_else(|_| "LW-Mesh-Tester.cfg".into())
 }
 
-fn ports_str(p: &[u16; 5]) -> String {
-    p.map(|x| x.to_string()).join(",")
+fn join<T: ToString>(v: &[T]) -> String {
+    v.iter().map(T::to_string).collect::<Vec<_>>().join(",")
 }
 
-fn parse_ports(v: &str) -> Option<[u16; 5]> {
-    let v: Vec<u16> = v
+fn parse5<T: std::str::FromStr>(v: &str) -> Option<[T; 5]> {
+    let v: Vec<T> = v
         .split(',')
         .map(|x| x.trim().parse().ok())
         .collect::<Option<_>>()?;
@@ -887,38 +867,24 @@ fn parse_ports(v: &str) -> Option<[u16; 5]> {
 }
 
 fn config_text(s: &State, a: &AudioDevices) -> String {
-    let mut out = format!(
-        "name={}\nbind_ip={}\nbroadcast={}\nsingle_port={}\nrx_ports={}\ntx_ports={}\nauto_add={}\ncamera={}\npreset={}\nvideo_kbps={}\nmic={}\nspeaker={}\n",
+    format!(
+        "name={}\nbind_ip={}\nsingle_port={}\nrx_ports={}\ntx_ports={}\nsend_to={}\ncamera={}\npreset={}\nvideo_kbps={}\ntext_period_ms={}\nmic={}\nspeaker={}\n",
         s.name,
         s.bind_ip,
-        s.bcast,
         s.ports.single as u8,
-        ports_str(&s.ports.rx),
-        ports_str(&s.ports.tx),
-        s.auto_add as u8,
+        join(&s.ports.rx),
+        join(&s.ports.tx),
+        join(&s.ports.to),
         s.cameras
             .get(s.cam_idx as usize)
             .cloned()
             .unwrap_or_default(),
         s.preset,
         s.video_kbps,
+        s.p_period_ms,
         a.mic_sel.clone().unwrap_or_default(),
         a.spk_sel.clone().unwrap_or_default(),
-    );
-    out += &format!("text_period_ms={}\n", s.p_period_ms);
-    // hand-added rows only: discovered ones come back by themselves; loopback is per session
-    for d in s.dests.iter().filter(|d| !d.auto && !d.ip.is_loopback()) {
-        let f = |i: Stream| d.on[i as usize] as u8;
-        out += &format!(
-            "dest={},{},{},{},{}\n",
-            d.ip,
-            f(Stream::Video),
-            f(Stream::Audio),
-            f(Stream::Text),
-            f(Stream::Test)
-        );
-    }
-    out
+    )
 }
 
 /// Applies a settings file to `s`; returns the saved (mic, speaker). Bad lines are ignored.
@@ -933,11 +899,10 @@ fn apply_config(s: &mut State, text: &str) -> (Option<String>, Option<String>) {
         match k.trim() {
             "name" if !v.is_empty() => s.name = v.into(),
             "bind_ip" => s.bind_ip = v.trim().into(),
-            "broadcast" => s.bcast = v.trim().into(),
             "single_port" => s.ports.single = flag(v),
-            "rx_ports" => s.ports.rx = parse_ports(v).unwrap_or(s.ports.rx),
-            "tx_ports" => s.ports.tx = parse_ports(v).unwrap_or(s.ports.tx),
-            "auto_add" => s.auto_add = flag(v),
+            "rx_ports" => s.ports.rx = parse5(v).unwrap_or(s.ports.rx),
+            "tx_ports" => s.ports.tx = parse5(v).unwrap_or(s.ports.tx),
+            "send_to" => s.ports.to = parse5(v).unwrap_or(s.ports.to),
             "camera" => s.cam_pref = v.into(),
             "preset" => {
                 s.preset = v
@@ -965,17 +930,6 @@ fn apply_config(s: &mut State, text: &str) -> (Option<String>, Option<String>) {
             }
             "mic" => mic = opt(v),
             "speaker" => spk = opt(v),
-            "dest" => {
-                let f: Vec<&str> = v.split(',').map(str::trim).collect();
-                if let (Some(Ok(ip)), 5) = (f.first().map(|x| x.parse::<Ipv4Addr>()), f.len()) {
-                    let on = |i: usize| f.get(i) == Some(&"1");
-                    s.dests.push(Dest {
-                        ip: IpAddr::V4(ip),
-                        on: [true, on(1), on(2), on(3), on(4)],
-                        auto: false,
-                    });
-                }
-            }
             _ => {}
         }
     }
@@ -991,14 +945,40 @@ enum Tab {
     Network,
 }
 
+/// Network tab edits, applied together with Apply.
+struct NetEdit {
+    ports: Ports,
+    to: [String; 5],
+    bind: String,
+}
+
+impl NetEdit {
+    fn from(s: &State) -> Self {
+        NetEdit {
+            ports: s.ports.clone(),
+            to: s.ports.to.map(|ip| ip.to_string()),
+            bind: s.bind_ip.clone(),
+        }
+    }
+    /// The edited plan, or which address is invalid.
+    fn parsed(&self) -> Result<Ports, String> {
+        let mut p = self.ports.clone();
+        for (i, t) in self.to.iter().enumerate() {
+            p.to[i] = t
+                .trim()
+                .parse()
+                .map_err(|_| format!("'{}' is not an IPv4 address", t.trim()))?;
+        }
+        Ok(p)
+    }
+}
+
 struct App {
     st: Shared,
     rx: SharedRx,
     audio: AudioDevices,
     input: String,
-    new_dest: String,
-    ports_edit: Ports,
-    bind_edit: String,
+    net: NetEdit,
     tab: Tab,
     textures: HashMap<u32, TextureHandle>,
     preview_tex: Option<TextureHandle>,
@@ -1015,28 +995,33 @@ impl App {
         let seq = s.next_seq;
         s.next_seq += 1;
         let buf = encode(TEXT, s.me, seq, now_us(), text.as_bytes());
-        let idx = s.chat.len();
-        let (sock, targets) = s.route(Stream::Text);
+        let to = s.dest(Stream::Text);
+        let expect = s.text_expect(to);
         s.chat.push(Chat {
             from: "me".into(),
             text,
             delivered: 0,
-            targets: targets.len(),
+            targets: expect.len(),
         });
-        let Some(sock) = sock else { return };
-        for to in targets {
-            let _ = sock.send_to(&buf, to);
-            s.pending.insert(
-                (seq, to.ip()),
-                Pending {
-                    buf: buf.clone(),
-                    to,
-                    tries: 1,
-                    last: Instant::now(),
-                    chat: idx,
-                },
-            );
-        }
+        let Some(sock) = s.sock(Stream::Text) else {
+            return;
+        };
+        let _ = sock.send_to(&buf, to);
+        let now = Instant::now();
+        let chat = s.chat.len() - 1;
+        s.pending.insert(
+            seq,
+            Pending {
+                buf,
+                to,
+                tries: 1,
+                last: now,
+                born: now,
+                chat,
+                expect,
+                acked: HashSet::new(),
+            },
+        );
     }
 
     fn save_settings(&self) {
@@ -1044,11 +1029,11 @@ impl App {
         let _ = std::fs::write(cfg_path(), text);
     }
 
-    fn apply_network(&mut self) {
+    fn apply_network(&mut self, ports: Ports) {
         {
             let mut s = self.st.lock().unwrap();
-            s.ports = self.ports_edit.clone();
-            s.bind_ip = self.bind_edit.clone();
+            s.ports = ports;
+            s.bind_ip = self.net.bind.trim().to_string();
             s.net_status = "Applying…".into();
         }
         let (st, rx) = (self.st.clone(), self.rx.clone());
@@ -1121,10 +1106,14 @@ impl eframe::App for App {
                 let mut lb = s.loopback;
                 if ui
                     .checkbox(&mut lb, "Loopback test")
-                    .on_hover_text("Adds 127.0.0.1 as a destination for every stream, to test the full encode → UDP → decode path on one laptop. Use headphones or mute to avoid audio feedback.")
+                    .on_hover_text("Sends every stream to 127.0.0.1 instead of the modem, to test the full encode → UDP → decode path on one laptop. Use headphones or mute to avoid audio feedback.")
                     .changed()
                 {
-                    s.set_loopback(lb);
+                    s.loopback = lb;
+                    if !lb {
+                        let me = s.me;
+                        s.peers.remove(&me);
+                    }
                 }
             });
         });
@@ -1205,7 +1194,11 @@ impl eframe::App for App {
                 "TX video {:.0} kbps   audio {:.0} kbps",
                 s.tx_vkbps, s.tx_akbps
             ));
-            ui.small("(TX counts every copy: video to 3 destinations = 3x)");
+            ui.small(format!(
+                "video → {}   audio → {}",
+                s.dest(Stream::Video),
+                s.dest(Stream::Audio)
+            ));
             ui.separator();
             ui.label("Local preview");
             if let Some(t) = &self.preview_tex {
@@ -1215,11 +1208,10 @@ impl eframe::App for App {
 
         egui::Panel::right("chat").min_size(280.0).show(ui, |ui| {
             ui.heading("Text");
-            ui.small("Goes to destinations with 'Text' ticked (Network tab).");
+            ui.small(format!("One copy to {} (Network tab).", st.lock().unwrap().dest(Stream::Text)));
             let send = ui
                 .horizontal(|ui| {
-                    let r =
-                        ui.add(egui::TextEdit::singleline(&mut self.input).desired_width(200.0));
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.input).desired_width(200.0));
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.button("Send").clicked() || enter
                 })
@@ -1232,7 +1224,7 @@ impl eframe::App for App {
                 let s = &mut *s;
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut s.p_on, "Send periodically, every")
-                        .on_hover_text("Sends the text in the box above again and again at this period. Each copy is ACKed but never retried.");
+                        .on_hover_text("Sends the text in the box above again and again at this period. Each message is ACKed by every laptop that receives it, but never retried.");
                     ui.add(egui::DragValue::new(&mut s.p_period_ms).range(PERIOD_MS).suffix(" ms").speed(1));
                 });
                 if s.p_on {
@@ -1241,47 +1233,47 @@ impl eframe::App for App {
                         ui.colored_label(egui::Color32::LIGHT_RED, "Type a message above to start");
                     }
                 }
-                let pct = if s.p_sent == 0 { 0.0 } else { s.p_acked as f64 * 100.0 / s.p_sent as f64 };
-                ui.small(format!(
-                    "sent {} · ACKed {} ({pct:.1} %) · ACK RTT {:.1} ms",
-                    s.p_sent, s.p_acked, s.p_rtt_ms
-                ));
-                if ui.small_button("Reset counters").clicked() {
-                    (s.p_sent, s.p_acked, s.p_rtt_ms) = (0, 0, 0.0);
-                    s.p_inflight.clear();
-                    for p in s.peers.values_mut() {
-                        p.ptext = PeriodicRx::default();
+                ui.small(format!("sent {}", s.p_sent));
+                let mut ids: Vec<u32> = s.peers.keys().copied().collect();
+                ids.sort();
+                for id in &ids {
+                    let p = &s.peers[id];
+                    if p.p_acked > 0 {
+                        let pct = p.p_acked as f64 * 100.0 / s.p_sent.max(1) as f64;
+                        ui.small(format!("  ACKed by {}: {} ({pct:.1} %) · RTT {:.1} ms", p.label(*id), p.p_acked, p.p_rtt_ms));
                     }
                 }
-                let mut ids: Vec<u32> = s.peers.iter().filter(|(_, p)| p.ptext.rx > 0).map(|(id, _)| *id).collect();
-                ids.sort();
-                for id in ids {
-                    let p = &s.peers[&id];
+                for id in &ids {
+                    let p = &s.peers[id];
                     let r = &p.ptext;
-                    ui.small(format!(
-                        "From {}: {} received · loss {:.1} % · every {:.1} ms · \"{}\"",
-                        p.label(id),
-                        r.rx,
-                        r.loss_pct(),
-                        r.interval_ms,
-                        r.text
-                    ));
+                    if r.rx > 0 {
+                        ui.small(format!(
+                            "From {}: {} received · loss {:.1} % · every {:.1} ms · \"{}\"",
+                            p.label(*id),
+                            r.rx,
+                            r.loss_pct(),
+                            r.interval_ms,
+                            r.text
+                        ));
+                    }
+                }
+                if ui.small_button("Reset counters").clicked() {
+                    s.p_sent = 0;
+                    s.p_inflight.clear();
+                    for p in s.peers.values_mut() {
+                        (p.ptext, p.p_acked, p.p_rtt_ms) = (PeriodicRx::default(), 0, 0.0);
+                    }
                 }
                 ui.separator();
             }
-            egui::ScrollArea::vertical()
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    let s = st.lock().unwrap();
-                    for c in &s.chat {
-                        let status = if c.from == "me" {
-                            format!("  [{}/{} delivered]", c.delivered, c.targets)
-                        } else {
-                            String::new()
-                        };
-                        ui.label(format!("{}: {}{}", c.from, c.text, status));
-                    }
-                });
+            egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                let s = st.lock().unwrap();
+                for c in &s.chat {
+                    let status =
+                        if c.from == "me" { format!("  [{}/{} delivered]", c.delivered, c.targets) } else { String::new() };
+                    ui.label(format!("{}: {}{}", c.from, c.text, status));
+                }
+            });
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -1307,14 +1299,9 @@ impl eframe::App for App {
                 Tab::Video => video_tab(ui, &st.lock().unwrap(), &self.textures),
                 Tab::Link => link_tab(ui, &mut st.lock().unwrap()),
                 Tab::Network => {
-                    if network_tab(
-                        ui,
-                        &mut st.lock().unwrap(),
-                        &mut self.ports_edit,
-                        &mut self.bind_edit,
-                        &mut self.new_dest,
-                    ) {
-                        self.apply_network();
+                    let apply = network_tab(ui, &mut st.lock().unwrap(), &mut self.net);
+                    if let Some(ports) = apply {
+                        self.apply_network(ports);
                     }
                 }
             }
@@ -1331,7 +1318,7 @@ fn video_tab(ui: &mut egui::Ui, s: &State, textures: &HashMap<u32, TextureHandle
         .collect();
     ids.sort();
     if ids.is_empty() {
-        ui.label("No incoming video yet. On the other laptop: Camera on + Send video, and make sure this laptop's IP has 'Video' ticked in its Network tab.");
+        ui.label("No incoming video yet. On the other laptop: Camera on + Send video, and its Video 'Send to' must reach this laptop (broadcast or this laptop's IP, same port).");
         ui.label("With only one laptop: tick 'Loopback test' in the top bar to watch your own stream come back through the network path.");
         return;
     }
@@ -1424,7 +1411,7 @@ fn link_tab(ui: &mut egui::Ui, s: &mut State) {
         ui.add(
             egui::Slider::new(&mut s.rate_kbps, 50..=12000)
                 .logarithmic(true)
-                .text("kbps per destination"),
+                .text("kbps"),
         );
         if ui
             .button(if s.running { "Stop" } else { "Start" })
@@ -1435,9 +1422,13 @@ fn link_tab(ui: &mut egui::Ui, s: &mut State) {
                 s.run_id = s.run_id.wrapping_add(1);
             }
         }
-        ui.label(format!("actual tx: {:.0} kbps", s.tx_kbps));
+        ui.label(format!(
+            "actual tx: {:.0} kbps → {}",
+            s.tx_kbps,
+            s.dest(Stream::Test)
+        ));
     });
-    ui.small("Goes to destinations with 'Link test' ticked (Network tab). Rates count the UDP payload only (IP+UDP headers add 28 bytes per packet). Raise the rate until loss appears to find the modem's real capacity. Stop video first for a clean measurement.");
+    ui.small("One copy to the Link test 'Send to' address (Network tab). Rates count the UDP payload only (IP+UDP headers add 28 bytes per packet). Raise the rate until loss appears to find the modem's real capacity. Stop video first for a clean measurement.");
 
     let half = (ui.available_height() / 2.0 - 14.0).max(100.0);
     for (title, kbps) in [
@@ -1460,15 +1451,9 @@ fn link_tab(ui: &mut egui::Ui, s: &mut State) {
     }
 }
 
-/// Returns true when the user pressed Apply for the bind IP / port plan.
-fn network_tab(
-    ui: &mut egui::Ui,
-    s: &mut State,
-    ports: &mut Ports,
-    bind: &mut String,
-    new_dest: &mut String,
-) -> bool {
-    let mut apply = false;
+/// Returns the new plan when the user pressed Apply with valid addresses.
+fn network_tab(ui: &mut egui::Ui, s: &mut State, net: &mut NetEdit) -> Option<Ports> {
+    let mut apply = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.heading("This laptop");
         egui::Grid::new("me").num_columns(2).show(ui, |ui| {
@@ -1476,96 +1461,84 @@ fn network_tab(
             ui.text_edit_singleline(&mut s.name);
             ui.end_row();
             ui.label("Bind IP");
-            ui.text_edit_singleline(bind)
+            ui.text_edit_singleline(&mut net.bind)
                 .on_hover_text("Local address to receive on. 0.0.0.0 = all interfaces; set the modem-side Ethernet IP to keep traffic off Wi-Fi.");
             ui.end_row();
-            ui.label("Broadcast address");
-            ui.text_edit_singleline(&mut s.bcast)
-                .on_hover_text("Where discovery beacons are sent, e.g. 192.168.10.255 for a 192.168.10.x /24 network.");
-            ui.end_row();
         });
 
         ui.add_space(8.0);
-        ui.heading("Ports");
-        ui.checkbox(&mut ports.single, "Same port for all streams");
-        ui.small("Separate ports let the RF modem prioritise by port, e.g. audio above video above link test.");
+        ui.heading("Streams");
+        ui.label("Each packet is handed to the RF modem once; the modem delivers it over RF.");
+        ui.small("Send to a broadcast address (e.g. 192.168.10.255) to reach every laptop, or to one laptop's IP to reach only it.");
+        ui.checkbox(&mut net.ports.single, "Same port and address for all streams");
         egui::Grid::new("ports").striped(true).show(ui, |ui| {
-            ui.strong("Stream");
-            ui.strong("Receive on (local)");
-            ui.strong("Send to (remote default)");
-            ui.end_row();
-            let rows: &[(Stream, &str)] = if ports.single { &[(Stream::Ctrl, "All streams")] } else { &STREAMS };
-            for (st, name) in rows {
-                let i = *st as usize;
-                ui.label(*name);
-                ui.add(egui::DragValue::new(&mut ports.rx[i]).range(1..=65535));
-                ui.add(egui::DragValue::new(&mut ports.tx[i]).range(1..=65535));
-                ui.end_row();
-            }
-        });
-        ui.small("'Send to' is used only for destinations that have not announced their own ports (one-way link or broadcast blocked). Peers that send beacons are reached on the ports they announce.");
-        ui.horizontal(|ui| {
-            let changed = *ports != s.ports || *bind != s.bind_ip;
-            if ui.add_enabled(changed, egui::Button::new("Apply")).clicked() {
-                apply = true;
-            }
-            if ui.button("Reset to defaults").clicked() {
-                *ports = Ports { single: ports.single, rx: DEFAULT_PORTS, tx: DEFAULT_PORTS };
-            }
-            ui.label(&s.net_status);
-        });
-
-        ui.add_space(8.0);
-        ui.heading("Destinations");
-        ui.checkbox(&mut s.auto_add, "Auto-add discovered peers (all streams ticked)");
-        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let mut remove = None;
-        egui::Grid::new("dests").striped(true).show(ui, |ui| {
-            for h in ["IP", "Peer", "Video", "Audio", "Text", "Link test", "Ports used (ctrl/video/audio/text/test)", ""] {
+            for h in ["Stream", "Receive on (local port)", "Send to (IP)", "Send to (port)"] {
                 ui.strong(h);
             }
             ui.end_row();
-            for (i, d) in s.dests.iter_mut().enumerate() {
-                ui.label(d.ip.to_string());
-                let peer = s.peers.values().find(|p| p.ip == Some(d.ip));
-                let status = match peer {
-                    Some(p) if p.alive() => p.name.clone(),
-                    Some(_) => "silent".into(),
-                    None if d.auto => "discovered".into(),
-                    None => "not heard yet".into(),
-                };
-                ui.label(if d.auto { format!("{status} (auto)") } else { status });
-                for st in [Stream::Video, Stream::Audio, Stream::Text, Stream::Test] {
-                    ui.checkbox(&mut d.on[st as usize], "");
+            let rows: &[(Stream, &str)] = if net.ports.single { &[(Stream::Ctrl, "All streams")] } else { &STREAMS };
+            for (st, name) in rows {
+                let i = *st as usize;
+                ui.label(*name);
+                ui.add(egui::DragValue::new(&mut net.ports.rx[i]).range(1..=65535));
+                let ok = net.to[i].trim().parse::<Ipv4Addr>().is_ok();
+                let r = ui.add_sized([130.0, 20.0], egui::TextEdit::singleline(&mut net.to[i]));
+                if !ok {
+                    r.on_hover_text("not an IPv4 address");
                 }
-                let used: [u16; 5] = peer.and_then(|p| p.ports).unwrap_or(STREAMS.map(|(st, _)| s.ports.tx(st)));
-                ui.label(used.map(|p| p.to_string()).join(" / "));
-                if ui.small_button("Remove").clicked() {
-                    remove = Some(i);
+                ui.add(egui::DragValue::new(&mut net.ports.tx[i]).range(1..=65535));
+                ui.end_row();
+            }
+        });
+        ui.small("Separate ports let the RF modem prioritise by port, e.g. audio above video above link test. Receivers must listen on the port you send to.");
+        let parsed = net.parsed();
+        ui.horizontal(|ui| {
+            let changed = parsed.as_ref().is_ok_and(|p| *p != s.ports) || net.bind.trim() != s.bind_ip;
+            if ui.add_enabled(parsed.is_ok() && changed, egui::Button::new("Apply")).clicked() {
+                apply = parsed.clone().ok();
+            }
+            if ui.button("Reset to defaults").clicked() {
+                let single = net.ports.single;
+                net.ports = Ports { single, ..Ports::default_plan() };
+                net.to = net.ports.to.map(|ip| ip.to_string());
+            }
+            match &parsed {
+                Err(e) => ui.colored_label(egui::Color32::LIGHT_RED, e),
+                Ok(_) => ui.label(&s.net_status),
+            };
+        });
+        if s.loopback {
+            ui.colored_label(egui::Color32::LIGHT_YELLOW, "Loopback test is on: every stream goes to 127.0.0.1 instead.");
+        }
+
+        ui.add_space(8.0);
+        ui.heading("Laptops heard");
+        let mut ids: Vec<u32> = s.peers.keys().copied().collect();
+        ids.sort();
+        if ids.is_empty() {
+            ui.label("None yet. They appear when their beacons arrive (Control stream).");
+        }
+        egui::Grid::new("heard").striped(true).show(ui, |ui| {
+            for h in ["Name", "IP", "Their receive ports (ctrl/video/audio/text/test)", "Seen", ""] {
+                ui.strong(h);
+            }
+            ui.end_row();
+            for id in ids {
+                let p = &s.peers[&id];
+                ui.label(p.label(id));
+                ui.label(p.ip.map_or("-".into(), |ip| ip.to_string()));
+                ui.label(p.ports.map_or("?".into(), |pp| pp.map(|x| x.to_string()).join(" / ")));
+                ui.label(p.last_seen.map_or("-".into(), |t| format!("{:.0}s ago", t.elapsed().as_secs_f64())));
+                // a stream we send on a port they don't listen on never reaches them
+                let mismatch = p.ports.is_some_and(|pp| !s.loopback && STREAMS.iter().any(|(st, _)| pp[*st as usize] != s.ports.tx(*st)));
+                if mismatch {
+                    ui.colored_label(egui::Color32::LIGHT_RED, "listens on other ports than we send to");
+                } else {
+                    ui.label("");
                 }
                 ui.end_row();
             }
         });
-        if let Some(i) = remove {
-            if s.dests[i].ip == lo {
-                s.set_loopback(false);
-            } else {
-                s.dests.remove(i);
-            }
-        }
-        ui.horizontal(|ui| {
-            ui.label("Add IP:");
-            ui.add(egui::TextEdit::singleline(new_dest).desired_width(130.0).hint_text("192.168.10.2"));
-            let ip = new_dest.trim().parse::<Ipv4Addr>().ok();
-            if ui.add_enabled(ip.is_some(), egui::Button::new("Add destination")).clicked() {
-                s.add_dest(IpAddr::V4(ip.unwrap()), false);
-                new_dest.clear();
-            }
-            if !new_dest.trim().is_empty() && ip.is_none() {
-                ui.colored_label(egui::Color32::LIGHT_RED, "not an IPv4 address");
-            }
-        });
-        ui.small("Each ticked box sends one copy of that stream to that IP (unicast). Discovered rows are skipped while their peer is silent; hand-added rows are always sent to.");
     });
     apply
 }
@@ -1580,7 +1553,7 @@ fn main() -> eframe::Result {
         Ok(text) => apply_config(&mut state, &text),
         Err(_) => (None, None),
     };
-    let (ports_edit, bind_edit) = (state.ports.clone(), state.bind_ip.clone());
+    let net = NetEdit::from(&state);
     let st = Arc::new(Mutex::new(state));
 
     let (mic_tx, mic_rx) = mpsc::channel();
@@ -1612,9 +1585,7 @@ fn main() -> eframe::Result {
                 rx,
                 audio,
                 input: String::new(),
-                new_dest: String::new(),
-                ports_edit,
-                bind_edit,
+                net,
                 tab: Tab::Video,
                 textures: HashMap::new(),
                 preview_tex: None,
@@ -1654,7 +1625,7 @@ mod tests {
         let p = Ports {
             single: false,
             rx: [1, 2, 3, 4, 5],
-            tx: DEFAULT_PORTS,
+            ..Ports::default_plan()
         };
         assert_eq!(
             parse_beacon(&beacon_body(&p, "LAPTOP-A")),
@@ -1666,45 +1637,85 @@ mod tests {
     }
 
     #[test]
-    fn routing_matrix_and_port_choice() {
+    fn exactly_one_destination_per_stream() {
         let mut s = State::new();
+        // default: everything to the broadcast address on 5004
+        for (st, _) in STREAMS {
+            assert_eq!(s.route(st).1, vec![SocketAddr::from((DEFAULT_TO, 5004))]);
+        }
+        // separate plan: each stream its own address and port, still one copy
+        let b: Ipv4Addr = "10.0.0.255".parse().unwrap();
+        let one: Ipv4Addr = "10.0.0.7".parse().unwrap();
         s.ports = Ports {
             single: false,
             rx: DEFAULT_PORTS,
             tx: [6000, 6001, 6002, 6003, 6004],
+            to: [b, one, b, b, one],
         };
-        let a: IpAddr = "10.0.0.2".parse().unwrap();
-        let b: IpAddr = "10.0.0.3".parse().unwrap();
-        s.dests.push(Dest {
-            ip: a,
-            on: [true, true, false, true, false],
-            auto: false,
-        });
-        s.dests.push(Dest {
-            ip: b,
-            on: [true; 5],
-            auto: true,
-        }); // auto + never heard -> skipped
-        // a has announced its ports; b has not
+        assert_eq!(
+            s.route(Stream::Video).1,
+            vec![SocketAddr::from((one, 6001))]
+        );
+        assert_eq!(s.route(Stream::Audio).1, vec![SocketAddr::from((b, 6002))]);
+        // peers heard add no extra copies
         s.peers.insert(
             1,
             Peer {
-                ip: Some(a),
-                ports: Some([7000, 7001, 7002, 7003, 7004]),
+                ip: Some("10.0.0.2".parse().unwrap()),
                 last_seen: Some(Instant::now()),
                 ..Default::default()
             },
         );
-        assert_eq!(s.route(Stream::Video).1, vec![SocketAddr::new(a, 7001)]);
-        assert!(s.route(Stream::Audio).1.is_empty());
-        s.dests[1].auto = false; // hand-added: always sent, on the remote-default port
-        assert_eq!(s.route(Stream::Audio).1, vec![SocketAddr::new(b, 6002)]);
-        s.ports.single = true;
-        s.peers.clear();
-        assert_eq!(
-            s.route(Stream::Text).1,
-            vec![SocketAddr::new(a, 6000), SocketAddr::new(b, 6000)]
+        s.peers.insert(
+            2,
+            Peer {
+                ip: Some("10.0.0.3".parse().unwrap()),
+                last_seen: Some(Instant::now()),
+                ..Default::default()
+            },
         );
+        assert_eq!(s.route(Stream::Text).1.len(), 1);
+        // loopback: back to this laptop's own receive port
+        s.loopback = true;
+        assert_eq!(
+            s.route(Stream::Video).1,
+            vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 5006))]
+        );
+    }
+
+    #[test]
+    fn text_receipts_expect_every_live_peer_on_broadcast() {
+        let mut s = State::new();
+        let a: IpAddr = "192.168.10.2".parse().unwrap();
+        let b: IpAddr = "192.168.10.3".parse().unwrap();
+        s.peers.insert(
+            1,
+            Peer {
+                ip: Some(a),
+                last_seen: Some(Instant::now()),
+                ..Default::default()
+            },
+        );
+        s.peers.insert(
+            2,
+            Peer {
+                ip: Some(b),
+                last_seen: Some(Instant::now()),
+                ..Default::default()
+            },
+        );
+        s.peers.insert(
+            3,
+            Peer {
+                ip: Some("192.168.10.9".parse().unwrap()),
+                ..Default::default()
+            },
+        ); // silent
+        assert_eq!(
+            s.text_expect(SocketAddr::from((DEFAULT_TO, 5004))),
+            HashSet::from([a, b])
+        );
+        assert_eq!(s.text_expect(SocketAddr::new(b, 5004)), HashSet::from([b])); // unicast to one laptop
     }
 
     #[test]
@@ -1714,30 +1725,22 @@ mod tests {
             single: false,
             rx: [5100, 5101, 5102, 5103, 5104],
             tx: [5200, 5201, 5202, 5203, 5204],
+            to: ["10.1.1.255".parse().unwrap(); 5],
         };
         s.bind_ip = "192.168.10.1".into();
-        s.dests.push(Dest {
-            ip: "192.168.10.2".parse().unwrap(),
-            on: [true, true, false, true, false],
-            auto: false,
-        });
-        s.dests.push(Dest {
-            ip: "192.168.10.9".parse().unwrap(),
-            on: [true; 5],
-            auto: true,
-        }); // not saved
         let (tx, _rx) = mpsc::channel();
         let text = config_text(&s, &AudioDevices::new(tx, Some("Mic X".into()), None));
         let mut t = State::new();
         let (mic, spk) = apply_config(
             &mut t,
-            &format!("{text}garbage\nrx_ports=1,2\npreset=99\ndest=not-an-ip,1,1,1,1\n"),
+            &format!(
+                "{text}garbage\nrx_ports=1,2\npreset=99\nsend_to=1.2.3.4,nope,1,1,1\ndest=1.2.3.4,1,1,1,1\n"
+            ),
         );
         assert_eq!(
             (t.ports.clone(), t.bind_ip.clone()),
             (s.ports.clone(), s.bind_ip.clone())
         );
-        assert_eq!(t.dests, vec![s.dests[0].clone()]);
         assert_eq!((mic.as_deref(), spk), (Some("Mic X"), None));
         assert_eq!(t.preset, 2); // out of range ignored
     }
