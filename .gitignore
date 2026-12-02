@@ -1,0 +1,4 @@
+/target
+# built exe goes to GitHub Releases; settings files are per-laptop
+/dist
+*.cfg

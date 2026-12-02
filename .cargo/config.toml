@@ -1,0 +1,7 @@
+# Static C runtime: the .exe must run on a clean Windows laptop with no VC++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+# bundled Opus CMakeLists predates CMake 4
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"

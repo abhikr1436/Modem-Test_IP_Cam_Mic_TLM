@@ -1,0 +1,13 @@
+﻿[package]
+name = "lwmesh"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+cpal = "0.18.2"
+eframe = "0.38.0"
+egui_plot = "0.39.0"
+nokhwa = { version = "0.10.11", features = ["input-native"] }
+openh264 = "0.9.10"
+opus = "0.4.0"
+socket2 = "0.6.5"
